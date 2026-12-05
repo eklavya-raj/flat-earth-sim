@@ -1,0 +1,11 @@
+*.exe
+*.obj
+obj/
+obj2/
+*.bin
+map.raw
+shots/
+*.mp4
+*.csv
+!checks/ocean_profile.csv
+__pycache__/
