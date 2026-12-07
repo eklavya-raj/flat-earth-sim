@@ -1,0 +1,287 @@
+// thousand km and thousand seconds or it all breaks
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B0 { vec4 pos[]; }; // w is the id
+layout(std430, binding = 1) buffer B1 { vec4 vel[]; }; // w is energy
+layout(std430, binding = 2) buffer B2 { vec4 pos2[]; };
+layout(std430, binding = 3) buffer B3 { vec4 vel2[]; };
+layout(std430, binding = 4) buffer B4 { vec4 acc[]; };
+layout(std430, binding = 5) buffer B5 { vec4 sta[]; };
+layout(std430, binding = 6) buffer B6 { uint start[]; };
+layout(std430, binding = 7) buffer B7 { uint tmp[]; };
+layout(std430, binding = 8) buffer B8 { vec4 fineM[]; };
+#if PASS == 5
+layout(std430, binding = 14) buffer B14 { vec4 orig[]; };
+#else
+layout(std430, binding = 9) buffer B9 { vec4 coarse[]; };
+#endif
+layout(std430, binding = 10) buffer B10 { ivec4 coarseId[]; };
+layout(std430, binding = 11) buffer B11 { uint nCoarse; uint vmaxBits; };
+layout(std430, binding = 12) buffer B12 { vec4 grav[]; };
+layout(std430, binding = 13) buffer B13 { vec4 nrm[]; };
+layout(std430, binding = 15) buffer B15 { vec4 old[]; };
+layout(std430, binding = 16) buffer B16 { vec4 old2[]; };
+
+uniform uint uN, uBase, uShift, uIron;
+uniform int uG, uMode, uPress;
+uniform float uL, uCell, uH, uVol, uDt, uDamp, uFric, uEta, uFdt, uStiff, uCool;
+
+const float G = 0.06674;
+const float PI = 3.14159265;
+
+// real numbers from a paper table A1
+struct Material { float normalDensity, hotPush, warmPush, stiffness, extraStiffness, heatScale, startsBoiling, allVapour, heatCapacity; };
+const Material IRON = Material(7.86, 0.5, 1.5, 128.0, 105.0, 9.5, 1.42, 8.45, 0.000449);
+const Material ROCK = Material(3.50, 0.5, 1.4, 131.0, 49.0, 550.0, 4.5, 15.0, 0.000790);
+
+bool isIron(float id) { return id + 0.5 < float(uIron); }
+Material materialOf(float id) { return isIron(id) ? IRON : ROCK; }
+float massOf(float id) { return uVol * (isIron(id) ? IRON.normalDensity : ROCK.normalDensity); }
+
+float pressure(Material material, float density, float energy) {
+    float ratio = density / material.normalDensity;
+    float squeeze = ratio - 1.0;
+    float heatLevel = energy / (material.heatScale * ratio * ratio) + 1.0;
+    float heatPush = (material.hotPush + material.warmPush / heatLevel) * density * energy;
+    float squeezePush = material.stiffness * squeeze + material.extraStiffness * squeeze * squeeze;
+    float push = uStiff * squeezePush + heatPush;
+    if (ratio >= 1.0 || energy <= material.startsBoiling) return push;
+    // hot rock turns to gas here
+    float spread = 1.0 / ratio - 1.0;
+    float fadingHeat = material.warmPush * density * energy / heatLevel;
+    float fadingSqueeze = uStiff * material.stiffness * squeeze * exp(-5.0 * spread);
+    float vapourPush = material.hotPush * density * energy;
+    vapourPush += (fadingHeat + fadingSqueeze) * exp(-5.0 * spread * spread);
+    float boiled = (energy - material.startsBoiling) / (material.allVapour - material.startsBoiling);
+    return mix(push, vapourPush, clamp(boiled, 0.0, 1.0));
+}
+// curve fit dont touch
+float coldEnergy(bool iron, float ratio) {
+    float squeeze = clamp(ratio - 1.0, 0.0, 1.6);
+    float fit = iron ? 8.1365 + squeeze * (-0.8293 + squeeze * (0.0086 + squeeze * (-0.0159 + squeeze * 0.0168)))
+                   : 18.7092 + squeeze * (-8.2856 + squeeze * (7.0885 + squeeze * (-4.7312 + squeeze * (1.922 - squeeze * 0.3373))));
+    return uStiff * squeeze * squeeze * fit;
+}
+
+ivec3 cellOf(vec3 position) { return clamp(ivec3(floor((position + uL) / uCell)), ivec3(0), ivec3(uG - 1)); }
+uint cellNumber(ivec3 cell) { return uint(cell.x + uG * (cell.y + uG * cell.z)); }
+
+float W(float r) {
+    float q = r / uH, s = 1.0 / (PI * uH * uH * uH);
+    if (q < 1.0) return s * (1.0 - 1.5 * q * q + 0.75 * q * q * q);
+    if (q < 2.0) { float a = 2.0 - q; return s * 0.25 * a * a * a; }
+    return 0.0;
+}
+float dW(float r) {
+    float q = r / uH, s = 1.0 / (PI * uH * uH * uH * uH * uH);
+    if (q < 1.0) return s * (-3.0 + 2.25 * q);
+    if (q < 2.0) { float a = 2.0 - q; return -s * 0.75 * a * a / q; }
+    return 0.0;
+}
+
+#if PASS == 0
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    vec3 a = acc[i].xyz + grav[i].xyz;
+    vec3 v = vel[i].xyz + a * uDt * 0.5;
+    float u = max(vel[i].w + acc[i].w * uDt * 0.5, 0.0), cold = coldEnergy(isIron(pos[i].w), sta[i].w);
+    if (uMode == 1) { v.xy = vec2(0.0); v.z *= uDamp; u = cold; }
+    if (uMode == 2) { v *= uDamp; u = cold; }
+    pos[i].xyz += v * uDt;
+    if (uMode == 1) a.xy = vec2(0.0);
+    // this was the 10 percent bug
+    old[i] = vec4(a, acc[i].w);
+    vel[i] = vec4(v + a * uDt * 0.5, uMode == 0 ? max(u + acc[i].w * uDt * 0.5, 0.0) : u);
+}
+#elif PASS == 1
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    vec3 v = vel[i].xyz + (acc[i].xyz + grav[i].xyz - old[i].xyz) * uDt * 0.5;
+    float u = max(vel[i].w + (acc[i].w - old[i].w) * uDt * 0.5, 0.0);
+    if (uMode == 1) v.xy = vec2(0.0);
+    float cold = coldEnergy(isIron(pos[i].w), sta[i].w);
+    if (uMode != 0) u = cold;
+    // cooling speedrun
+    if (u > cold) u = cold + (u - cold) * uCool;
+    vel[i] = vec4(v, u);
+}
+#elif PASS == 2
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    atomicAdd(start[cellNumber(cellOf(pos[i].xyz)) + 1u], 1u);
+}
+#elif PASS == 3
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i > uint(uG * uG * uG)) return;
+    tmp[i] = start[i] + (i >= uShift ? start[i - uShift] : 0u);
+}
+#elif PASS == 4
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    uint c = cellNumber(cellOf(pos[i].xyz));
+    uint d = start[c] + atomicAdd(tmp[c], 1u);
+    pos2[d] = pos[i];
+    vel2[d] = vel[i];
+    old2[d] = old[i];
+}
+#elif PASS == 5 // density
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    vec3 p = pos[i].xyz;
+    ivec3 c = cellOf(p);
+    // count chunks not mass or iron breaks everything
+    float crowd = 0.0;
+    vec2 wIron = vec2(0.0), wRock = vec2(0.0);
+    vec3 n = vec3(0.0);
+    mat3 L = mat3(0.0);
+    ivec3 lo = max(c - 1, ivec3(0)), hi = min(c + 1, ivec3(uG - 1));
+    for (int z = lo.z; z <= hi.z; z++)
+    for (int y = lo.y; y <= hi.y; y++) {
+        uint a = start[cellNumber(ivec3(lo.x, y, z))], b = start[cellNumber(ivec3(hi.x, y, z)) + 1u];
+        for (uint j = a; j < b; j++) {
+            vec3 d = p - pos[j].xyz;
+            float r2 = dot(d, d);
+            if (r2 >= 4.0 * uH * uH) continue;
+            float r = sqrt(r2), w = W(r);
+            crowd += w;
+            if (isIron(pos[j].w)) wIron += w * vec2(1.0, vel[j].w); else wRock += w * vec2(1.0, vel[j].w);
+            n -= uVol * dW(r) * d;
+            if (uFric > 0.0) L += outerProduct((vel[j].xyz - vel[i].xyz), d) * dW(r);
+        }
+    }
+    bool iron = isIron(pos[i].w);
+    Material m = materialOf(pos[i].w);
+    float density = massOf(pos[i].w) * crowd, ratio = crowd * uVol, energy = vel[i].w;
+    float P = pressure(m, density, energy);
+    float e = 2e-3, P2 = pressure(m, density * (1.0 + e), energy + max(P, 0.0) / density * e);
+    float sound = sqrt(max((P2 - P) / (density * e), 0.25));
+    P = uPress == 0 ? 0.0 : max(P, 0.0); // broken rock cant pull
+    sta[i] = vec4(density, P, sound, ratio);
+    float hot = max(energy - coldEnergy(iron, ratio), 0.0) / m.heatCapacity * 0.001;
+    float smoothHot = max((wIron.y - wIron.x * coldEnergy(true, ratio)) / IRON.heatCapacity + (wRock.y - wRock.x * coldEnergy(false, ratio)) / ROCK.heatCapacity, 0.0) / crowd * 0.001;
+    float eta = 0.0;
+    if (uFric > 0.0) {
+        L /= crowd;
+        mat3 S = 0.5 * (L + transpose(L));
+        float t = (S[0][0] + S[1][1] + S[2][2]) / 3.0;
+        S[0][0] -= t; S[1][1] -= t; S[2][2] -= t;
+        float rate = sqrt(2.0 * (dot(S[0], S[0]) + dot(S[1], S[1]) + dot(S[2], S[2])));
+        eta = uFric * P * (1.0 - smoothstep(1.1, 1.8, hot)) / (rate + 1e-3);
+        eta = min(eta, 0.1 * density * uH * uH / uFdt);
+        if (uEta < 0.0) eta = rate;
+        if (uEta > 0.0) eta = uEta;
+    }
+    nrm[i] = vec4(n, eta);
+    old2[i].w = smoothHot;
+    uint id = uint(pos[i].w + 0.5);
+    orig[id].w = max(orig[id].w, smoothHot);
+}
+#elif PASS == 6 // pressure
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    vec3 p = pos[i].xyz, v = vel[i].xyz;
+    vec4 si = sta[i];
+    float mi = massOf(pos[i].w), ci = si.x / mi, pushI = si.y / (ci * ci);
+    ivec3 c = cellOf(p);
+    vec3 a3 = vec3(0.0);
+    float du = 0.0, vs = si.z;
+    ivec3 lo = max(c - 1, ivec3(0)), hi = min(c + 1, ivec3(uG - 1));
+    if (uPress == 1)
+    for (int z = lo.z; z <= hi.z; z++)
+    for (int y = lo.y; y <= hi.y; y++) {
+        uint a = start[cellNumber(ivec3(lo.x, y, z))], b = start[cellNumber(ivec3(hi.x, y, z)) + 1u];
+        for (uint j = a; j < b; j++) {
+            if (j == i) continue;
+            vec3 d = p - pos[j].xyz;
+            float r2 = dot(d, d);
+            if (r2 >= 4.0 * uH * uH || r2 < 1e-12) continue;
+            float r = sqrt(r2);
+            vec4 sj = sta[j];
+            float mj = massOf(pos[j].w), cj = sj.x / mj;
+            vec3 dv = v - vel[j].xyz;
+            float vr = dot(dv, d), visc = 0.0;
+            if (vr < 0.0) {
+                float mu = uH * vr / (r2 + 0.01 * uH * uH);
+                float cb = 0.5 * (si.z + sj.z);
+                visc = (-1.0 * cb * mu + 2.0 * mu * mu) / (0.5 * (si.x + sj.x));
+                vs = max(vs, cb - 2.0 * mu);
+            }
+            float g = dW(r);
+            a3 -= ((pushI + sj.y / (cj * cj)) / mi + mj * visc) * g * d;
+            du += (pushI / mi + 0.5 * mj * visc) * g * vr;
+            if (uFric > 0.0) {
+                float f = -mj * (nrm[i].w + nrm[j].w) / (si.x * sj.x) * g;
+                a3 -= f * dv;
+                du += 0.5 * f * dot(dv, dv);
+            }
+        }
+    }
+    acc[i] = vec4(a3, du);
+    atomicMax(vmaxBits, floatBitsToUint(vs));
+}
+#elif PASS == 7
+void main() {
+    uint c = gl_GlobalInvocationID.x + uBase;
+    if (c >= uint(uG * uG * uG)) return;
+    vec3 s = vec3(0.0);
+    float mass = 0.0;
+    uint a = start[c], b = start[c + 1u];
+    for (uint j = a; j < b; j++) { float m = massOf(pos[j].w); s += m * pos[j].xyz; mass += m; }
+    fineM[c] = b > a ? vec4(s / mass, mass) : vec4(0.0);
+}
+#elif PASS == 8
+void main() {
+    uint k = gl_GlobalInvocationID.x + uBase;
+    int g2 = uG / 2;
+    if (k >= uint(g2 * g2 * g2)) return;
+    ivec3 c = ivec3(int(k) % g2, (int(k) / g2) % g2, int(k) / (g2 * g2));
+    vec3 s = vec3(0.0);
+    float m = 0.0;
+    for (int o = 0; o < 8; o++) {
+        vec4 f = fineM[cellNumber(c * 2 + ivec3(o & 1, (o >> 1) & 1, o >> 2))];
+        s += f.xyz * f.w;
+        m += f.w;
+    }
+    if (m <= 0.0) return;
+    uint d = atomicAdd(nCoarse, 1u);
+    coarse[d] = vec4(s / m, m);
+    coarseId[d] = ivec4(c, 0);
+}
+#elif PASS == 9 // gravity
+void main() {
+    uint i = gl_GlobalInvocationID.x + uBase;
+    if (i >= uN) return;
+    vec3 p = pos[i].xyz, a = vec3(0.0);
+    float phi = 0.0;
+    ivec3 pc = cellOf(p) / 2;
+    uint n = nCoarse;
+    for (uint k = 0u; k < n; k++) {
+        ivec3 o = abs(coarseId[k].xyz - pc);
+        if (max(o.x, max(o.y, o.z)) <= 1) continue;
+        vec3 d = coarse[k].xyz - p;
+        float q = inversesqrt(dot(d, d) + 1e-6);
+        float m = coarse[k].w * q;
+        phi -= m;
+        a += m * q * q * d;
+    }
+    ivec3 lo = max(pc * 2 - 2, ivec3(0)), hi = min(pc * 2 + 3, ivec3(uG - 1));
+    for (int z = lo.z; z <= hi.z; z++)
+    for (int y = lo.y; y <= hi.y; y++)
+    for (int x = lo.x; x <= hi.x; x++) {
+        vec4 f = fineM[cellNumber(ivec3(x, y, z))];
+        if (f.w == 0.0) continue;
+        vec3 d = f.xyz - p;
+        float q = inversesqrt(dot(d, d) + uH * uH);
+        float m = f.w * q;
+        phi -= m;
+        a += m * q * q * d;
+    }
+    grav[i] = vec4(G * a, G * phi);
+}
+#endif
