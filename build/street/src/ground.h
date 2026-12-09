@@ -56,6 +56,7 @@ struct Ground {
     double sidewaysPull = 0, downPull = 1.935, grip = 0.7, bounce = 0.55, airDensity = 1.2;
     std::vector<Ball> balls;
     std::vector<Car> cars;
+    std::vector<double> boxes;   // parked stuff that doesnt move. lo xyz then hi xyz
     std::vector<float> wheelRadius;
 
     static void cross(const double* a, const double* b, double* out) {
@@ -91,6 +92,28 @@ struct Ground {
             ball.speed[k] += change[k];
             ball.spin[k] += newSpin[k] / (0.4 * ball.radius * ball.radius);
         }
+    }
+    // push the ball out of the box, works even if it got all the way in
+    void hitBox(Ball& ball, const double* low, const double* high, const double* boxSpeed, double bounciness) {
+        double normal[3], distance = 0;
+        for (int k = 0; k < 3; k++) { normal[k] = ball.position[k] - std::min(std::max(ball.position[k], low[k]), high[k]); distance += normal[k] * normal[k]; }
+        distance = sqrt(distance);
+        if (distance >= ball.radius) return;
+        double overlap;
+        if (distance > 1e-9) {
+            for (double& x : normal) x /= distance;
+            overlap = ball.radius - distance;
+        } else {
+            int face = 0; double best = 1e30, sign = 1;
+            for (int k = 0; k < 3; k++) {
+                double a = ball.position[k] - low[k], b = high[k] - ball.position[k];
+                if (a < best) { best = a; face = k; sign = -1; }
+                if (b < best) { best = b; face = k; sign = 1; }
+            }
+            normal[0] = normal[1] = normal[2] = 0; normal[face] = sign;
+            overlap = best + ball.radius;
+        }
+        touch(ball, normal, overlap, boxSpeed, bounciness);
     }
     void hit(Ball& a, Ball& b) {
         double normal[3], distance = 0;
@@ -147,14 +170,10 @@ struct Ground {
                 if (overlap > 0) touch(ball, normal, overlap, still, bounce);
             }
             for (auto& car : cars) {
-                double low[3] = {car.x - 0.9, 0.2, car.z - car.halfLength}, high[3] = {car.x + 0.9, 1.4, car.z + car.halfLength};
-                double normal[3], distance = 0, carSpeed[3] = {0, 0, car.speed};
-                for (int k = 0; k < 3; k++) { normal[k] = ball.position[k] - std::min(std::max(ball.position[k], low[k]), high[k]); distance += normal[k] * normal[k]; }
-                distance = sqrt(distance);
-                if (distance >= ball.radius || distance < 1e-9) continue;
-                for (double& x : normal) x /= distance;
-                touch(ball, normal, ball.radius - distance, carSpeed, 0.3);
+                double low[3] = {car.x - 0.9, 0.2, car.z - car.halfLength}, high[3] = {car.x + 0.9, 1.4, car.z + car.halfLength}, carSpeed[3] = {0, 0, car.speed};
+                hitBox(ball, low, high, carSpeed, 0.3);
             }
+            for (size_t i = 0; i + 5 < boxes.size(); i += 6) hitBox(ball, &boxes[i], &boxes[i + 3], still, 0.3);
         }
     }
 };
