@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
     };
     std::string m = readFile("../map.raw");
     GLuint map = tex(4096, 4096, GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, m.data(), true);
-    // water frames, 2 simulated minutes apart: depth and speed, in km
+    // water frames, 5 simulated minutes apart: depth and speed, in km
     FILE* wf = fopen("../water/ocean.bin", "rb");
     int hd[2] = {1, 1};
     if (!wf || fread(hd, 4, 2, wf) != 2) { printf("no ocean.bin\n"); return 1; }
@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
         V3 to = {(float)val("tx", t, 0), (float)val("ty", t, 0), (float)val("tz", t, 0)};
         V3 eye = to + V3{(float)(d * cos(el) * sin(az)), (float)(-d * cos(el) * cos(az)), (float)(d * sin(el))};
         V3 F = norm(to - eye), R = norm(cross(F, {0, 0, 1})), U = cross(R, F);
-        double k = std::min(std::max(val("hour", t, 0) * 30, 0.0), hd[1] - 1.001);
+        double k = std::min(std::max(val("hour", t, 0) * 12, 0.0), hd[1] - 1.001);
         water(0, (int)k);
         water(1, (int)k + 1);
         double s = val("sun", t, 0) * PI / 180, fl = val("flat", t, 0) >= 0.5;
@@ -126,6 +126,8 @@ int main(int argc, char** argv) {
         glUniform1f(loc(p, "uMix"), (float)(k - (int)k));
         glUniform1f(loc(p, "uFlat"), (float)fl);
         glUniform1f(loc(p, "uAir"), (float)val("air", t, 0));
+        glUniform1f(loc(p, "uRing"), (float)val("ring", t, 1));
+        glUniform1f(loc(p, "uLift"), (float)val("lift", t, 0));
         glUniform1f(loc(p, "uExp"), (float)val("exp", t, 1));
         glUniform1f(loc(p, "uTall"), (float)val("tall", t, 1));
         glUniform1f(loc(p, "uCalm"), val("calm", t, 0) >= 0.5 ? 1.0f : 0.0f);
